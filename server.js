@@ -508,4 +508,76 @@ app.delete("/api/reviews/:id", needAdmin, async (req, res) => {
   }
 });
 
+/* ---------- COUPONS ---------- */
+const Coupon = mongoose.model("Coupon", new mongoose.Schema({
+  code: { type: String, default: "" },
+  type: { type: String, default: "percent" },
+  value: { type: Number, default: 0 },
+  expiry: { type: String, default: "" },
+  minOrder: { type: Number, default: 0 },
+  active: { type: Boolean, default: true },
+  usedCount: { type: Number, default: 0 },
+  createdAt: { type: Date, default: Date.now },
+}));
+
+// Public: active coupons for the home page cards and checkout
+app.get("/api/coupons", async (req, res) => {
+  try {
+    const all = await Coupon.find({ active: true }).sort({ createdAt: -1 }).lean();
+    const today = new Date().toISOString().slice(0, 10);
+    res.json(all.filter((c) => !c.expiry || c.expiry >= today));
+  } catch (e) { res.status(500).json({ error: "server error" }); }
+});
+
+// Public: check a coupon code against a rent total
+app.post("/api/coupons/validate", async (req, res) => {
+  try {
+    const code = String((req.body || {}).code || "").trim().toUpperCase();
+    const total = Number((req.body || {}).total) || 0;
+    const c = await Coupon.findOne({ code }).lean();
+    if (!c || !c.active) return res.json({ valid: false, message: "This coupon code is invalid or has expired." });
+    const today = new Date().toISOString().slice(0, 10);
+    if (c.expiry && c.expiry < today) return res.json({ valid: false, message: "This coupon code is invalid or has expired." });
+    if (c.minOrder && total < c.minOrder) return res.json({ valid: false, message: "This coupon needs a minimum order of Rs." + c.minOrder + "." });
+    const discount = c.type === "flat" ? Math.min(Number(c.value) || 0, total) : Math.round(total * (Number(c.value) || 0) / 100);
+    res.json({ valid: true, code: c.code, type: c.type, value: c.value, discount });
+  } catch (e) { res.status(500).json({ error: "server error" }); }
+});
+
+// Public: count one use after a successful order
+app.post("/api/coupons/redeem", async (req, res) => {
+  try {
+    const code = String((req.body || {}).code || "").trim().toUpperCase();
+    if (code) await Coupon.updateOne({ code }, { $inc: { usedCount: 1 } });
+    res.json({ ok: true });
+  } catch (e) { res.status(500).json({ error: "server error" }); }
+});
+
+// Admin: list all coupons
+app.get("/api/coupons/all", needAdmin, async (req, res) => {
+  try { res.json(await Coupon.find({}).sort({ createdAt: -1 }).lean()); }
+  catch (e) { res.status(500).json({ error: "server error" }); }
+});
+
+// Admin: create or update a coupon
+app.post("/api/coupons", needAdmin, async (req, res) => {
+  try {
+    const b = req.body || {};
+    const code = String(b.code || "").trim().toUpperCase();
+    if (!code) return res.status(400).json({ error: "code required" });
+    const data = { code, type: b.type === "flat" ? "flat" : "percent", value: Number(b.value) || 0, expiry: b.expiry || "", minOrder: Number(b.minOrder) || 0, active: b.active !== false };
+    if (b._id) { await Coupon.updateOne({ _id: b._id }, { $set: data }); return res.json({ ok: true, updated: true }); }
+    const exists = await Coupon.findOne({ code });
+    if (exists) return res.status(400).json({ error: "code exists" });
+    const c = await Coupon.create(data);
+    res.json({ ok: true, id: c._id });
+  } catch (e) { res.status(500).json({ error: "server error" }); }
+});
+
+// Admin: delete a coupon
+app.delete("/api/coupons/:id", needAdmin, async (req, res) => {
+  try { await Coupon.deleteOne({ _id: req.params.id }); res.json({ ok: true }); }
+  catch (e) { res.status(500).json({ error: "server error" }); }
+});
+
 app.listen(PORT, () => console.log("InHouseGym backend running on port " + PORT));
