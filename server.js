@@ -93,6 +93,16 @@ const cartSchema = new mongoose.Schema(
 );
 const Cart = mongoose.model("Cart", cartSchema);
 
+const reviewSchema = new mongoose.Schema({
+  name: { type: String, default: "" },
+  product: { type: String, default: "" },
+  rating: { type: Number, default: 5 },
+  text: { type: String, default: "" },
+  status: { type: String, default: "pending" },
+  createdAt: { type: Date, default: Date.now },
+});
+const Review = mongoose.model("Review", reviewSchema);
+
 
 // ---------- Helpers ----------
 function publicUser(doc) {
@@ -438,5 +448,64 @@ app.post("/api/cart", async (req, res) => {
   }
 });
 
+
+// Reviews: customer website par apna review + star rating de sakta hai.
+// Naya review pehle "pending" rehta hai — admin approve kare tabhi website par dikhta hai.
+app.post("/api/reviews", async (req, res) => {
+  try {
+    const name = String(req.body.name || "").trim().slice(0, 60);
+    const text = String(req.body.text || "").trim().slice(0, 600);
+    const product = String(req.body.product || "").trim().slice(0, 80);
+    const rating = Math.max(1, Math.min(5, Number(req.body.rating) || 5));
+    if (!name || !text) return res.status(400).json({ error: "name and review required" });
+    const doc = await Review.create({ name, product, rating, text, status: "pending" });
+    res.json({ ok: true, id: doc._id });
+  } catch (e) {
+    res.status(500).json({ error: "db error" });
+  }
+});
+
+// Website par sirf approved reviews dikhte hain.
+app.get("/api/reviews", async (req, res) => {
+  try {
+    const docs = await Review.find({ status: "approved" }).sort({ createdAt: -1 }).limit(24);
+    res.json(docs);
+  } catch (e) {
+    res.status(500).json({ error: "db error" });
+  }
+});
+
+// Admin: saare reviews (pending + approved).
+app.get("/api/reviews/all", needAdmin, async (req, res) => {
+  try {
+    const docs = await Review.find({}).sort({ createdAt: -1 }).limit(100);
+    res.json(docs);
+  } catch (e) {
+    res.status(500).json({ error: "db error" });
+  }
+});
+
+// Admin: review approve / wapas pending karna.
+app.post("/api/reviews/:id/status", needAdmin, async (req, res) => {
+  try {
+    const status = req.body.status === "approved" ? "approved" : "pending";
+    const doc = await Review.findByIdAndUpdate(req.params.id, { status }, { new: true });
+    if (!doc) return res.status(404).json({ error: "review not found" });
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ error: "db error" });
+  }
+});
+
+// Admin: review delete.
+app.delete("/api/reviews/:id", needAdmin, async (req, res) => {
+  try {
+    const doc = await Review.findByIdAndDelete(req.params.id);
+    if (!doc) return res.status(404).json({ error: "review not found" });
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ error: "db error" });
+  }
+});
 
 app.listen(PORT, () => console.log("InHouseGym backend running on port " + PORT));
