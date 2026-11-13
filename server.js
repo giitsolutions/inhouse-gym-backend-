@@ -515,6 +515,7 @@ const Coupon = mongoose.model("Coupon", new mongoose.Schema({
   value: { type: Number, default: 0 },
   expiry: { type: String, default: "" },
   minOrder: { type: Number, default: 0 },
+  category: { type: String, default: "All Equipment" },
   active: { type: Boolean, default: true },
   usedCount: { type: Number, default: 0 },
   createdAt: { type: Date, default: Date.now },
@@ -534,13 +535,17 @@ app.post("/api/coupons/validate", async (req, res) => {
   try {
     const code = String((req.body || {}).code || "").trim().toUpperCase();
     const total = Number((req.body || {}).total) || 0;
+    const items = Array.isArray((req.body || {}).items) ? (req.body || {}).items : [];
     const c = await Coupon.findOne({ code }).lean();
     if (!c || !c.active) return res.json({ valid: false, message: "This coupon code is invalid or has expired." });
     const today = new Date().toISOString().slice(0, 10);
     if (c.expiry && c.expiry < today) return res.json({ valid: false, message: "This coupon code is invalid or has expired." });
-    if (c.minOrder && total < c.minOrder) return res.json({ valid: false, message: "This coupon needs a minimum order of Rs." + c.minOrder + "." });
-    const discount = c.type === "flat" ? Math.min(Number(c.value) || 0, total) : Math.round(total * (Number(c.value) || 0) / 100);
-    res.json({ valid: true, code: c.code, type: c.type, value: c.value, discount });
+    const category = c.category || "All Equipment";
+    const eligibleTotal = items.length ? items.filter(i => category === "All Equipment" || (i.category || "") === category).reduce((s, i) => s + (Number(i.price) || 0) * (Number(i.qty) || 1), 0) : total;
+    if (eligibleTotal <= 0) return res.json({ valid: false, message: "This coupon is only for " + category + " equipment." });
+    if (c.minOrder && eligibleTotal < c.minOrder) return res.json({ valid: false, message: "This coupon needs a minimum order of Rs." + c.minOrder + (category === "All Equipment" ? "." : " on " + category + " equipment.") });
+    const discount = c.type === "flat" ? Math.min(Number(c.value) || 0, eligibleTotal) : Math.round(eligibleTotal * (Number(c.value) || 0) / 100);
+    res.json({ valid: true, code: c.code, type: c.type, value: c.value, discount, category, eligibleTotal });
   } catch (e) { res.status(500).json({ error: "server error" }); }
 });
 
@@ -565,7 +570,8 @@ app.post("/api/coupons", needAdmin, async (req, res) => {
     const b = req.body || {};
     const code = String(b.code || "").trim().toUpperCase();
     if (!code) return res.status(400).json({ error: "code required" });
-    const data = { code, type: b.type === "flat" ? "flat" : "percent", value: Number(b.value) || 0, expiry: b.expiry || "", minOrder: Number(b.minOrder) || 0, active: b.active !== false };
+    const data = { code, type: b.type === "flat" ? "flat" : "percent", value: Number(b.value) || 0, expiry: b.expiry || "", minOrder: Number(b.minOrder) || 0, active: b.active !== false, category: String(b.category || "All Equipment") };
+    if (b._id && !b.category) delete data.category;
     if (b._id) { await Coupon.updateOne({ _id: b._id }, { $set: data }); return res.json({ ok: true, updated: true }); }
     const exists = await Coupon.findOne({ code });
     if (exists) return res.status(400).json({ error: "code exists" });
