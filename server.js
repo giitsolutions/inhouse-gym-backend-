@@ -83,6 +83,30 @@ const rentalSchema = new mongoose.Schema(
   { strict: false, timestamps: true }
 );
 const Rental = mongoose.model("Rental", rentalSchema);
+
+// ---------- Order number counter ----------
+// Naye orders ko 5-digit sequential number dena: 10001, 10002, ...
+// Counter atomic hai ($inc), isliye do customers ek saath order karein to bhi
+// number kabhi duplicate nahi hoga. Purane orders 6-digit random the, isliye
+// 10001 se shuru karne par unse takraar nahi hogi.
+const counterSchema = new mongoose.Schema({
+  _id: { type: String, required: true },
+  seq: { type: Number, default: 10000 },
+});
+const Counter = mongoose.model("Counter", counterSchema);
+async function nextOrderNo() {
+  await Counter.findOneAndUpdate(
+    { _id: "orderNo" },
+    { $setOnInsert: { seq: 10000 } },
+    { upsert: true, new: true }
+  );
+  const doc = await Counter.findOneAndUpdate(
+    { _id: "orderNo" },
+    { $inc: { seq: 1 } },
+    { new: true }
+  );
+  return String(doc.seq);
+}
 // ---------- Cart (per-user, cross-device) ----------
 const cartSchema = new mongoose.Schema(
   {
@@ -350,9 +374,15 @@ app.post("/api/rentals", async (req, res) => {
     if (!list.length || list.some((r) => !r || typeof r !== "object")) {
       return res.status(400).json({ error: "rental object required" });
     }
+    // Har checkout ko ek hi sequential 5-digit order number do (10001, 10002, ...).
+    // Ek checkout me 2 equipment hon to bhi dono ko wahi ek number milta hai.
+    let batchOrderNo = null;
+    try { batchOrderNo = await nextOrderNo(); } catch (e) { console.error("order counter error:", e.message); }
     const cleaned = list.map((r) => {
       const { password, passwordHash, _id, __v, ...rest } = r;
       if (rest.customerEmail) rest.customerEmail = String(rest.customerEmail).trim().toLowerCase();
+      if (batchOrderNo) rest.order = batchOrderNo;
+      else if (!/^\d{5}$/.test(String(rest.order || ""))) rest.order = String(10000 + Math.floor(Math.random() * 90000));
       return rest;
     });
     const created = await Rental.insertMany(cleaned);
