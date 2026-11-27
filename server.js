@@ -175,7 +175,7 @@ async function findRentalByParam(param) {
 }
 
 // ---------- Routes ----------
-app.get("/api/health", (req, res) => res.json({ ok: true }));
+app.get("/api/health", (req, res) => res.json({ ok: true, version: "1.0.1" }));
 
 app.get("/api/products", async (req, res) => {
   try {
