@@ -639,4 +639,67 @@ app.delete("/api/coupons/:id", needAdmin, async (req, res) => {
   catch (e) { res.status(500).json({ error: "server error" }); }
 });
 
+/* ---------- CUSTOMER QUESTIONS (FAQ page) ---------- */
+const Question = mongoose.model("Question", new mongoose.Schema({
+  name: { type: String, default: "" },
+  contact: { type: String, default: "" },
+  email: { type: String, default: "" },
+  orderNo: { type: String, default: "" },
+  question: { type: String, default: "" },
+  answer: { type: String, default: "" },
+  published: { type: Boolean, default: false },
+  answeredAt: { type: Date },
+  createdAt: { type: Date, default: Date.now },
+}));
+
+// Public: a customer sends a question from the FAQ page
+app.post("/api/questions", async (req, res) => {
+  try {
+    const b = req.body || {};
+    const name = String(b.name || "").trim().slice(0, 60);
+    const contact = String(b.contact || "").trim().slice(0, 80);
+    const question = String(b.question || "").trim().slice(0, 800);
+    const orderNo = String(b.orderNo || "").trim().slice(0, 20);
+    const email = String(b.email || "").trim().toLowerCase().slice(0, 80);
+    if (!name || !contact || question.length < 5) return res.status(400).json({ error: "name, contact and question required" });
+    const doc = await Question.create({ name, contact, email, orderNo, question });
+    res.json({ ok: true, id: doc._id });
+  } catch (e) { res.status(500).json({ error: "db error" }); }
+});
+
+// Public: only answered + published questions (no names or contact details)
+app.get("/api/questions/public", async (req, res) => {
+  try {
+    const docs = await Question.find({ published: true, answer: { $ne: "" } })
+      .sort({ answeredAt: -1 }).limit(50).select("question answer createdAt").lean();
+    res.json(docs);
+  } catch (e) { res.json([]); }
+});
+
+// Admin: all questions
+app.get("/api/questions/all", needAdmin, async (req, res) => {
+  try { res.json(await Question.find({}).sort({ createdAt: -1 }).limit(500).lean()); }
+  catch (e) { res.status(500).json({ error: "db error" }); }
+});
+
+// Admin: save an answer (published = show on the FAQ page)
+app.post("/api/questions/:id/answer", needAdmin, async (req, res) => {
+  try {
+    const answer = String((req.body || {}).answer || "").trim().slice(0, 2000);
+    const doc = await Question.findByIdAndUpdate(
+      req.params.id,
+      { answer, published: !!(req.body || {}).published, answeredAt: new Date() },
+      { new: true }
+    );
+    if (!doc) return res.status(404).json({ error: "question not found" });
+    res.json({ ok: true });
+  } catch (e) { res.status(500).json({ error: "db error" }); }
+});
+
+// Admin: delete a question
+app.delete("/api/questions/:id", needAdmin, async (req, res) => {
+  try { await Question.findByIdAndDelete(req.params.id); res.json({ ok: true }); }
+  catch (e) { res.status(500).json({ error: "db error" }); }
+});
+
 app.listen(PORT, () => console.log("InHouseGym backend running on port " + PORT));
