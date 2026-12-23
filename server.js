@@ -191,12 +191,45 @@ app.put("/api/products", needAdmin, async (req, res) => {
     if (!Array.isArray(req.body)) {
       return res.status(400).json({ error: "products must be an array" });
     }
+    // Photo-wipe guard: an old/cached frontend once saved a slim catalog
+    // (uploaded photos stripped to fit localStorage) back over the real
+    // one, and the photos were lost from the database too. Admin edits
+    // one product at a time, so if 2+ products lose their photo in a
+    // single save it is that slim-copy accident, not an intentional
+    // removal - keep the photos already stored for those products.
+    // Replacing a photo, or clearing a single product's photo, still works.
+    let catalog = req.body;
+    const existingDoc = await KV.findOne({ key: "products" });
+    const existing = existingDoc && Array.isArray(existingDoc.data) ? existingDoc.data : [];
+    if (existing.length && catalog.length) {
+      const byId = new Map(existing.filter(p => p && p.id !== undefined).map(p => [String(p.id), p]));
+      let lostPhotos = 0;
+      for (const p of catalog) {
+        const old = p && byId.get(String(p.id));
+        if (!old) continue;
+        if (old.image && !p.image) lostPhotos++;
+        else if (Array.isArray(old.images) && old.images.length && !(Array.isArray(p.images) && p.images.length)) lostPhotos++;
+      }
+      if (lostPhotos >= 2) {
+        catalog = catalog.map(p => {
+          const old = p && byId.get(String(p.id));
+          if (!old) return p;
+          const restored = { ...p };
+          if (old.image && !restored.image) restored.image = old.image;
+          if (Array.isArray(old.images) && old.images.length && !(Array.isArray(restored.images) && restored.images.length)) {
+            restored.images = old.images;
+          }
+          return restored;
+        });
+        console.warn(`Products save: ${lostPhotos} product photos were empty in the incoming catalog, kept the stored photos instead.`);
+      }
+    }
     await KV.findOneAndUpdate(
       { key: "products" },
-      { key: "products", data: req.body, updatedAt: new Date() },
+      { key: "products", data: catalog, updatedAt: new Date() },
       { upsert: true }
     );
-    res.json({ ok: true, count: req.body.length });
+    res.json({ ok: true, count: catalog.length });
   } catch (e) {
     res.status(500).json({ error: "db error" });
   }
@@ -390,6 +423,110 @@ app.get("/api/rentals", needAdmin, async (req, res) => {
   }
 });
 
+// ---------- Price verification (MongoDB = single source of truth) ----------
+// The server calculates every price itself from the saved products + offer.
+// Whatever price the browser sends is only compared, never trusted.
+const OFFER_ALIASES = {
+  "gurugram (haryana)": "Gurugram",
+  "faridabad (haryana)": "Faridabad",
+  "ghaziabad (uttar pradesh)": "Ghaziabad",
+  "noida (uttar pradesh)": "Noida",
+};
+function normLoc(name) {
+  const clean = String(name || "").trim();
+  return OFFER_ALIASES[clean.toLowerCase()] || clean;
+}
+function gstRateFor(location) {
+  return ["gurugram", "faridabad"].includes(normLoc(location).toLowerCase()) ? 0 : 18;
+}
+function offerLive(offer) {
+  if (!offer || !offer.enabled) return false;
+  if (offer.end && new Date(offer.end).getTime() <= Date.now()) return false;
+  if (offer.start && new Date(offer.start).getTime() > Date.now()) return false;
+  return true;
+}
+function discountFor(product, offer, location) {
+  if (!offerLive(offer)) return 0;
+  const loc = normLoc(location).toLowerCase();
+  const map = offer.locationOffers || {};
+  const key = Object.keys(map).find((k) => normLoc(k).toLowerCase() === loc);
+  const byLoc = key ? Number(map[key]) || 0 : 0;
+  if (byLoc > 0) return Math.min(100, byLoc);
+  return offer.category === "All Equipment" || offer.category === product.category
+    ? Math.min(100, Number(offer.discount) || 0)
+    : 0;
+}
+function basePriceFor(product, months) {
+  const p1 = Number(product.price);
+  if (!Number.isFinite(p1) || p1 <= 0) return NaN;
+  if (months === 1) return p1;
+  if (months === 3) return Number(product.price3Month) > 0 ? Number(product.price3Month) : p1 * 3;
+  return Number(product.price6Month) > 0 ? Number(product.price6Month) : p1 * 6;
+}
+async function loadCatalog() {
+  const [pd, od] = await Promise.all([KV.findOne({ key: "products" }), KV.findOne({ key: "offer" })]);
+  const products = Array.isArray(pd && pd.data) ? pd.data : [];
+  return { products, offer: (od && od.data) || {} };
+}
+// items: [{id, months, qty}] -> { ok, lines, rentTotal, couponDiscount, gstRate, gstAmount, totalAmount, message }
+async function buildQuote(items, location, couponCode) {
+  if (!Array.isArray(items) || !items.length) return { ok: false, message: "No items to price." };
+  const { products, offer } = await loadCatalog();
+  if (!products.length) return { ok: false, message: "Prices are not available right now. Please try again." };
+  const lines = [];
+  for (const it of items) {
+    const product = products.find((p) => String(p.id) === String(it.id));
+    if (!product) return { ok: false, message: "An item in your cart is no longer available. Please remove it and try again.", missing: String(it.id) };
+    const months = Number(it.months);
+    const qty = Number(it.qty);
+    if (![1, 3, 6].includes(months)) return { ok: false, message: "Invalid rental duration." };
+    if (!Number.isInteger(qty) || qty < 1 || qty > 20) return { ok: false, message: "Invalid quantity." };
+    const base = basePriceFor(product, months);
+    if (!Number.isFinite(base)) return { ok: false, message: "Price is not set for " + (product.name || "this item") + "." };
+    const pct = discountFor(product, offer, location);
+    const unit = pct > 0 ? Math.round((base * (100 - pct)) / 100) : Math.round(base);
+    lines.push({ id: String(product.id), name: product.name, category: product.category || "", months, qty, basePrice: Math.round(base), discountPct: pct, unitPrice: unit, lineTotal: unit * qty });
+  }
+  const rentTotal = lines.reduce((s, l) => s + l.lineTotal, 0);
+  let couponDiscount = 0;
+  let couponApplied = "";
+  const code = String(couponCode || "").trim().toUpperCase();
+  let couponMessage = "";
+  if (code) {
+    const c = await Coupon.findOne({ code }).lean();
+    const today = new Date().toISOString().slice(0, 10);
+    if (!c || !c.active || (c.expiry && c.expiry < today)) couponMessage = "This coupon code is invalid or has expired.";
+    else {
+      const category = c.category || "All Equipment";
+      const eligible = lines.filter((l) => category === "All Equipment" || l.category === category).reduce((s, l) => s + l.lineTotal, 0);
+      if (eligible <= 0) couponMessage = "This coupon is only for " + category + " equipment.";
+      else if (c.minOrder && eligible < c.minOrder) couponMessage = "This coupon needs a minimum order of Rs." + c.minOrder + ".";
+      else {
+        couponDiscount = c.type === "flat" ? Math.min(Number(c.value) || 0, eligible) : Math.round((eligible * (Number(c.value) || 0)) / 100);
+        couponApplied = c.code;
+      }
+    }
+  }
+  const gstRate = gstRateFor(location);
+  const taxable = Math.max(0, rentTotal - couponDiscount);
+  const gstAmount = Math.round((taxable * gstRate) / 100);
+  return { ok: true, lines, rentTotal, couponDiscount, couponCode: couponApplied, couponMessage, gstRate, gstAmount, totalAmount: taxable + gstAmount };
+}
+function itemsFromRentals(list) {
+  return list.map((r) => ({ id: r.productId ?? r.id, months: r.rentalMonths ?? r.duration ?? r.months, qty: r.qty ?? 1 }));
+}
+
+// Public: price quote for the checkout page (also used to refresh old cart prices)
+app.post("/api/quote", async (req, res) => {
+  try {
+    const b = req.body || {};
+    const q = await buildQuote(b.items, b.location, b.couponCode);
+    res.status(q.ok ? 200 : 400).json(q);
+  } catch (e) {
+    res.status(500).json({ ok: false, message: "server error" });
+  }
+});
+
 // Checkout: save one rental or an array of rentals.
 app.post("/api/rentals", async (req, res) => {
   try {
@@ -397,6 +534,34 @@ app.post("/api/rentals", async (req, res) => {
     if (!list.length || list.some((r) => !r || typeof r !== "object")) {
       return res.status(400).json({ error: "rental object required" });
     }
+    // ---- Verify prices on the server. The browser's prices are never trusted. ----
+    const location = list[0].deliveryLocation || list[0].customerCity || "";
+    const quote = await buildQuote(itemsFromRentals(list), location, list[0].couponCode);
+    if (!quote.ok) return res.status(400).json({ error: "INVALID_ORDER", message: quote.message });
+    const sentRent = list.reduce((t, r) => t + (Number(r.rentalPrice) || 0) * (Number(r.qty) || 1), 0);
+    const sentTotal = Number(list[0].totalAmount);
+    const lineWrong = list.some((r, i) => Math.abs((Number(r.rentalPrice) || 0) - quote.lines[i].unitPrice) > 1);
+    if (lineWrong || Math.abs(sentRent - quote.rentTotal) > 1 || (Number.isFinite(sentTotal) && sentTotal > 0 && Math.abs(sentTotal - quote.totalAmount) > 1)) {
+      console.warn("PRICE_MISMATCH rejected: sent", sentRent, sentTotal, "verified", quote.rentTotal, quote.totalAmount);
+      return res.status(409).json({ error: "PRICE_MISMATCH", message: "Prices have changed. Please review your order and confirm again.", quote });
+    }
+    list.forEach((r, i) => {
+      const l = quote.lines[i];
+      r.productId = l.id;
+      r.rentalPrice = l.unitPrice;
+      r.rentalBasePrice = l.basePrice;
+      r.rentalMonths = l.months;
+      r.duration = l.months;
+      r.qty = l.qty;
+      r.rentTotal = quote.rentTotal;
+      r.couponCode = quote.couponCode;
+      r.couponDiscount = quote.couponDiscount;
+      r.gstRate = quote.gstRate;
+      r.gstAmount = quote.gstAmount;
+      r.totalAmount = quote.totalAmount;
+      r.deliveryLocation = location;
+      r.priceVerified = true;
+    });
     // Give every checkout a single sequential 5-digit order number (10001, 10002, ...).
     // Even if one checkout has 2 equipments, both get that same one number.
     let batchOrderNo = null;
