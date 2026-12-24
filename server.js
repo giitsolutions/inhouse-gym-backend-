@@ -174,6 +174,23 @@ async function findRentalByParam(param) {
   return null;
 }
 
+// Free catalog backup: before the products catalog is overwritten, keep a
+// copy of the previous catalog in the same KV collection, so a bad save
+// can be undone without a paid Atlas backup. Only the last 20 copies are
+// kept; each catalog is well under 1 MB, so this stays inside the free tier.
+const PRODUCTS_BACKUP_PREFIX = "products-backup-";
+const PRODUCTS_BACKUP_KEEP = 20;
+async function saveProductsBackup(existing) {
+  if (!Array.isArray(existing) || !existing.length) return;
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  await KV.create({ key: PRODUCTS_BACKUP_PREFIX + stamp, data: existing, updatedAt: new Date() });
+  const backups = await KV.find({ key: new RegExp("^" + PRODUCTS_BACKUP_PREFIX) })
+    .sort({ updatedAt: -1 })
+    .select("key");
+  const extra = backups.slice(PRODUCTS_BACKUP_KEEP).map(b => b.key);
+  if (extra.length) await KV.deleteMany({ key: { $in: extra } });
+}
+
 // ---------- Routes ----------
 app.get("/api/health", (req, res) => res.json({ ok: true, version: "1.0.1" }));
 
@@ -224,12 +241,44 @@ app.put("/api/products", needAdmin, async (req, res) => {
         console.warn(`Products save: ${lostPhotos} product photos were empty in the incoming catalog, kept the stored photos instead.`);
       }
     }
+    if (existing.length && JSON.stringify(existing) !== JSON.stringify(catalog)) {
+      await saveProductsBackup(existing);
+    }
     await KV.findOneAndUpdate(
       { key: "products" },
       { key: "products", data: catalog, updatedAt: new Date() },
       { upsert: true }
     );
     res.json({ ok: true, count: catalog.length });
+  } catch (e) {
+    res.status(500).json({ error: "db error" });
+  }
+});
+
+// List catalog backups (admin only): key, time and product count.
+app.get("/api/products/backups", needAdmin, async (req, res) => {
+  try {
+    const backups = await KV.find({ key: new RegExp("^" + PRODUCTS_BACKUP_PREFIX) })
+      .sort({ updatedAt: -1 });
+    res.json(backups.map(b => ({
+      key: b.key,
+      updatedAt: b.updatedAt,
+      count: Array.isArray(b.data) ? b.data.length : 0,
+    })));
+  } catch (e) {
+    res.status(500).json({ error: "db error" });
+  }
+});
+
+// Download one catalog backup (admin only).
+app.get("/api/products/backups/:key", needAdmin, async (req, res) => {
+  try {
+    if (!String(req.params.key).startsWith(PRODUCTS_BACKUP_PREFIX)) {
+      return res.status(400).json({ error: "not a backup key" });
+    }
+    const doc = await KV.findOne({ key: req.params.key });
+    if (!doc) return res.status(404).json({ error: "backup not found" });
+    res.json(doc.data);
   } catch (e) {
     res.status(500).json({ error: "db error" });
   }
