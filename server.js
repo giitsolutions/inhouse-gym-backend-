@@ -192,7 +192,7 @@ async function saveProductsBackup(existing) {
 }
 
 // ---------- Routes ----------
-app.get("/api/health", (req, res) => res.json({ ok: true, version: "1.0.1" }));
+app.get("/api/health", (req, res) => res.json({ ok: true, version: "1.0.2" }));
 
 app.get("/api/products", async (req, res) => {
   try {
@@ -218,6 +218,23 @@ app.put("/api/products", needAdmin, async (req, res) => {
     let catalog = req.body;
     const existingDoc = await KV.findOne({ key: "products" });
     const existing = existingDoc && Array.isArray(existingDoc.data) ? existingDoc.data : [];
+    // Count guard: a save that wipes the catalog or drops many products at
+    // once is almost always an accident (empty/starter/stale copy), not an
+    // intentional edit. Block it unless the admin explicitly confirms
+    // (the admin panel then re-sends with the header x-allow-shrink: 1).
+    if (req.headers["x-allow-shrink"] !== "1") {
+      const emptySave = catalog.length === 0 && existing.length > 0;
+      const bigDrop = existing.length >= 5 && catalog.length < Math.ceil(existing.length * 0.8);
+      if (emptySave || bigDrop) {
+        console.warn(`Products save blocked: ${existing.length} -> ${catalog.length} products.`);
+        return res.status(409).json({
+          error: "CATALOG_SHRINK_BLOCKED",
+          existingCount: existing.length,
+          incomingCount: catalog.length,
+          message: "This save would remove many products, so it was blocked.",
+        });
+      }
+    }
     if (existing.length && catalog.length) {
       const byId = new Map(existing.filter(p => p && p.id !== undefined).map(p => [String(p.id), p]));
       let lostPhotos = 0;
@@ -284,6 +301,32 @@ app.get("/api/products/backups/:key", needAdmin, async (req, res) => {
   }
 });
 
+// Restore the live catalog from one backup (admin only). The catalog that is
+// live right now is backed up first, so a restore can itself be undone.
+app.post("/api/products/restore", needAdmin, async (req, res) => {
+  try {
+    const key = String((req.body && req.body.key) || "");
+    if (!key.startsWith(PRODUCTS_BACKUP_PREFIX)) {
+      return res.status(400).json({ error: "not a backup key" });
+    }
+    const doc = await KV.findOne({ key });
+    if (!doc || !Array.isArray(doc.data) || !doc.data.length) {
+      return res.status(404).json({ error: "backup not found or empty" });
+    }
+    const currentDoc = await KV.findOne({ key: "products" });
+    const current = currentDoc && Array.isArray(currentDoc.data) ? currentDoc.data : [];
+    if (current.length) await saveProductsBackup(current);
+    await KV.findOneAndUpdate(
+      { key: "products" },
+      { key: "products", data: doc.data, updatedAt: new Date() },
+      { upsert: true }
+    );
+    res.json({ ok: true, count: doc.data.length, products: doc.data });
+  } catch (e) {
+    res.status(500).json({ error: "db error" });
+  }
+});
+
 app.get("/api/offer", async (req, res) => {
   try {
     const doc = await KV.findOne({ key: "offer" });
@@ -293,8 +336,28 @@ app.get("/api/offer", async (req, res) => {
   }
 });
 
+// One-step undo for small settings: before offer / return-policy is
+// overwritten, the previous value is kept under "<key>-previous".
+async function keepPreviousKv(key) {
+  const old = await KV.findOne({ key });
+  if (old && old.data && typeof old.data === "object") {
+    await KV.findOneAndUpdate(
+      { key: key + "-previous" },
+      { key: key + "-previous", data: old.data, updatedAt: new Date() },
+      { upsert: true }
+    );
+  }
+}
+function isPlainObject(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
 app.put("/api/offer", needAdmin, async (req, res) => {
   try {
+    if (!isPlainObject(req.body) || Object.keys(req.body).length === 0) {
+      return res.status(400).json({ error: "offer must be a non-empty object" });
+    }
+    await keepPreviousKv("offer");
     await KV.findOneAndUpdate(
       { key: "offer" },
       { key: "offer", data: req.body || {}, updatedAt: new Date() },
@@ -318,6 +381,10 @@ app.get("/api/return-policy", async (req, res) => {
 
 app.put("/api/return-policy", needAdmin, async (req, res) => {
   try {
+    if (!isPlainObject(req.body)) {
+      return res.status(400).json({ error: "return policy must be an object" });
+    }
+    await keepPreviousKv("return-policy");
     await KV.findOneAndUpdate(
       { key: "return-policy" },
       { key: "return-policy", data: req.body || {}, updatedAt: new Date() },
@@ -488,6 +555,15 @@ function normLoc(name) {
 function gstRateFor(location) {
   return ["gurugram", "faridabad"].includes(normLoc(location).toLowerCase()) ? 0 : 18;
 }
+// Delivery city -> PIN code prefixes. GST follows the delivery city + PIN
+// entered at checkout, so browsing with a no-GST location cannot skip GST.
+const CITY_PIN_PREFIXES = { Delhi: ["110"], Gurugram: ["122"], Faridabad: ["121"], Noida: ["2013"], Ghaziabad: ["2010", "2012"] };
+function pinMatchesCity(city, pin) {
+  const prefixes = CITY_PIN_PREFIXES[normLoc(city)];
+  if (!prefixes) return false;
+  const clean = String(pin || "").replace(/\D/g, "");
+  return /^\d{6}$/.test(clean) && prefixes.some((x) => clean.startsWith(x));
+}
 function offerLive(offer) {
   if (!offer || !offer.enabled) return false;
   if (offer.end && new Date(offer.end).getTime() <= Date.now()) return false;
@@ -569,6 +645,7 @@ function itemsFromRentals(list) {
 app.post("/api/quote", async (req, res) => {
   try {
     const b = req.body || {};
+    if (b.pin && !pinMatchesCity(b.location, b.pin)) return res.status(400).json({ ok: false, message: "This PIN code does not match " + normLoc(b.location) + ". Please check your delivery city and PIN code." });
     const q = await buildQuote(b.items, b.location, b.couponCode);
     res.status(q.ok ? 200 : 400).json(q);
   } catch (e) {
@@ -584,7 +661,8 @@ app.post("/api/rentals", async (req, res) => {
       return res.status(400).json({ error: "rental object required" });
     }
     // ---- Verify prices on the server. The browser's prices are never trusted. ----
-    const location = list[0].deliveryLocation || list[0].customerCity || "";
+    const location = list[0].customerCity || list[0].deliveryLocation || "";
+    if (!pinMatchesCity(location, list[0].customerPin)) return res.status(400).json({ error: "PIN_MISMATCH", message: "This PIN code does not match " + normLoc(location) + ". Please check your delivery city and PIN code." });
     const quote = await buildQuote(itemsFromRentals(list), location, list[0].couponCode);
     if (!quote.ok) return res.status(400).json({ error: "INVALID_ORDER", message: quote.message });
     const sentRent = list.reduce((t, r) => t + (Number(r.rentalPrice) || 0) * (Number(r.qty) || 1), 0);
